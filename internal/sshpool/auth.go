@@ -1,0 +1,171 @@
+package sshpool
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
+
+	"sshell/internal/control"
+)
+
+func clientConfig(req control.ConnectRequest, target Target) (*ssh.ClientConfig, io.Closer, error) {
+	methods, agentConn, err := authMethods(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	callback, err := hostKeyCallback(req)
+	if err != nil {
+		if agentConn != nil {
+			_ = agentConn.Close()
+		}
+		return nil, nil, err
+	}
+	return &ssh.ClientConfig{
+		User:            target.User,
+		Auth:            methods,
+		HostKeyCallback: callback,
+		Timeout:         10 * time.Second,
+	}, agentConn, nil
+}
+
+func authMethods(req control.ConnectRequest) ([]ssh.AuthMethod, io.Closer, error) {
+	var methods []ssh.AuthMethod
+
+	if req.Identity != "" {
+		signer, err := readSigner(req.Identity, req.Passphrase)
+		if err != nil {
+			return nil, nil, err
+		}
+		methods = append(methods, ssh.PublicKeys(signer))
+	} else {
+		if signer := defaultSigner(req.Passphrase); signer != nil {
+			methods = append(methods, ssh.PublicKeys(signer))
+		}
+	}
+
+	var agentConn io.Closer
+	method, conn, agentErr := agentAuthMethod()
+	if agentErr == nil {
+		methods = append(methods, method)
+		agentConn = conn
+	}
+	if req.Password != "" {
+		methods = append(methods, ssh.Password(req.Password))
+	}
+	if len(methods) == 0 {
+		if agentErr != nil {
+			return nil, nil, fmt.Errorf(
+				"no SSH credentials found; use --identity or --password (SSH agent unavailable: %v)",
+				agentErr,
+			)
+		}
+		return nil, nil, errors.New("no SSH credentials found; use --identity or --password")
+	}
+	return methods, agentConn, nil
+}
+
+func readSigner(path, passphrase string) (ssh.Signer, error) {
+	path, err := expandHome(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read identity %s: %w", path, err)
+	}
+	if passphrase != "" {
+		signer, err := ssh.ParsePrivateKeyWithPassphrase(key, []byte(passphrase))
+		if err != nil {
+			return nil, fmt.Errorf("parse encrypted identity %s: %w", path, err)
+		}
+		return signer, nil
+	}
+	signer, err := ssh.ParsePrivateKey(key)
+	if err != nil {
+		var missing *ssh.PassphraseMissingError
+		if errors.As(err, &missing) {
+			return nil, fmt.Errorf("identity %s is encrypted; add --ask-passphrase", path)
+		}
+		return nil, fmt.Errorf("parse identity %s: %w", path, err)
+	}
+	return signer, nil
+}
+
+func defaultSigner(passphrase string) ssh.Signer {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
+		path := filepath.Join(home, ".ssh", name)
+		signer, err := readSigner(path, passphrase)
+		if err == nil {
+			return signer
+		}
+	}
+	return nil
+}
+
+func agentAuthMethod() (ssh.AuthMethod, io.Closer, error) {
+	conn, err := dialAgent(time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	signers, err := agent.NewClient(conn).Signers()
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	if len(signers) == 0 {
+		_ = conn.Close()
+		return nil, nil, errors.New("SSH agent has no identities")
+	}
+	return ssh.PublicKeys(signers...), conn, nil
+}
+
+func hostKeyCallback(req control.ConnectRequest) (ssh.HostKeyCallback, error) {
+	if req.Insecure {
+		return ssh.InsecureIgnoreHostKey(), nil
+	}
+	path := req.KnownHosts
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("find known_hosts: %w", err)
+		}
+		path = filepath.Join(home, ".ssh", "known_hosts")
+	} else {
+		var err error
+		path, err = expandHome(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	callback, err := knownhosts.New(path)
+	if err != nil {
+		return nil, fmt.Errorf("load known_hosts %s: %w (use --insecure only for trusted test systems)", path, err)
+	}
+	return callback, nil
+}
+
+func expandHome(path string) (string, error) {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~\\") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("expand home directory: %w", err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, path[2:]), nil
+	}
+	return filepath.Clean(path), nil
+}
