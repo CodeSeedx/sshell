@@ -13,7 +13,7 @@ func TestProfileStoreRoundTripNeverPersistsSecrets(t *testing.T) {
 	request := ConnectRequest{
 		Name: "prod", Target: "deploy@example.com:2222", Identity: "~/.ssh/prod",
 		KnownHosts: "~/.ssh/known_hosts", Password: "password-secret",
-		Passphrase: "passphrase-secret",
+		Passphrase: "passphrase-secret", SavePassword: true,
 	}
 	if err := store.Upsert(ProfileFromConnectRequest(request)); err != nil {
 		t.Fatalf("Upsert: %v", err)
@@ -33,6 +33,9 @@ func TestProfileStoreRoundTripNeverPersistsSecrets(t *testing.T) {
 	}
 	if len(profiles) != 1 || profiles[0].Name != request.Name || profiles[0].Target != request.Target {
 		t.Fatalf("profiles = %#v", profiles)
+	}
+	if !profiles[0].PasswordSaved {
+		t.Fatalf("profiles[0] = %#v, want password_saved", profiles[0])
 	}
 
 	updated := profiles[0]

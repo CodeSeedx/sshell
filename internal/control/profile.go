@@ -13,18 +13,20 @@ import (
 const profileFileVersion = 1
 
 type ConnectionProfile struct {
-	Name       string `json:"name"`
-	Target     string `json:"target"`
-	User       string `json:"user,omitempty"`
-	Identity   string `json:"identity,omitempty"`
-	KnownHosts string `json:"known_hosts,omitempty"`
-	Insecure   bool   `json:"insecure,omitempty"`
+	Name          string `json:"name"`
+	Target        string `json:"target"`
+	User          string `json:"user,omitempty"`
+	Identity      string `json:"identity,omitempty"`
+	KnownHosts    string `json:"known_hosts,omitempty"`
+	Insecure      bool   `json:"insecure,omitempty"`
+	PasswordSaved bool   `json:"password_saved,omitempty"`
 }
 
 func ProfileFromConnectRequest(req ConnectRequest) ConnectionProfile {
 	return ConnectionProfile{
 		Name: req.Name, Target: req.Target, User: req.User, Identity: req.Identity,
 		KnownHosts: req.KnownHosts, Insecure: req.Insecure,
+		PasswordSaved: req.SavePassword,
 	}
 }
 
@@ -32,8 +34,14 @@ func (p ConnectionProfile) ConnectRequest() ConnectRequest {
 	return ConnectRequest{
 		Name: p.Name, Target: p.Target, User: p.User, Identity: p.Identity,
 		KnownHosts: p.KnownHosts, Insecure: p.Insecure,
+		SavePassword: p.PasswordSaved,
 	}
 }
+
+// KeyringAccount is the deterministic keyring account name for the profile's
+// stored secret. It survives daemon restarts and separates secrets per
+// connection.
+func (p ConnectionProfile) KeyringAccount() string { return p.Name }
 
 func ProfilesPath(statePath string) string {
 	return filepath.Join(filepath.Dir(statePath), "connections.json")

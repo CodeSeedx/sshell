@@ -24,6 +24,7 @@ import (
 	"sshell/internal/control"
 	"sshell/internal/filelock"
 	jobmanager "sshell/internal/jobs"
+	"sshell/internal/secretring"
 	"sshell/internal/sshpool"
 )
 
@@ -32,6 +33,7 @@ type server struct {
 	manager       *sshpool.Manager
 	jobs          *jobmanager.Manager
 	profiles      *control.ProfileStore
+	secrets       secretring.Ring
 	profileMu     sync.RWMutex
 	profileErrors map[string]string
 	shutdown      chan struct{}
@@ -85,6 +87,12 @@ func Run(statePath string) error {
 		token: token, manager: sshManager, jobs: jobs,
 		profiles:      control.NewProfileStore(control.ProfilesPath(statePath)),
 		profileErrors: make(map[string]string), shutdown: make(chan struct{}),
+	}
+	secrets, err := secretring.Open(filepath.Dir(statePath), secretring.AllowFileFallback())
+	if err != nil {
+		log.Printf("open secret store: %v", err)
+	} else {
+		app.secrets = secrets
 	}
 	app.restoreProfiles()
 	httpServer := &http.Server{
@@ -193,11 +201,35 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 // persistProfile stores the connection profile for auto-recovery. Temporary
 // connections (password, passphrase, or --no-save) leave any previously
 // saved profile untouched: only an explicit disconnect removes saved config.
+// --save-password connections additionally write the password to the secret
+// store; the profile itself never contains the secret.
 func (s *server) persistProfile(req control.ConnectRequest) error {
 	if !shouldPersistProfile(req) {
 		return nil
 	}
-	return s.profiles.Upsert(control.ProfileFromConnectRequest(req))
+	if req.SavePassword {
+		if s.secrets == nil {
+			return errors.New(
+				"cannot save password: OS keyring unavailable; set " +
+					secretring.FileKeyringEnv + "=1 to enable the weaker encrypted-file fallback",
+			)
+		}
+		if err := s.secrets.Store(req.Name, req.Password); err != nil {
+			return fmt.Errorf("cannot save password: %w", err)
+		}
+	}
+	profile := control.ProfileFromConnectRequest(req)
+	if err := s.profiles.Upsert(profile); err != nil {
+		if req.SavePassword && s.secrets != nil {
+			// Do not leave an orphaned secret behind with no profile pointing
+			// at it; best-effort cleanup so the keyring does not accumulate.
+			if deleteErr := s.secrets.Delete(req.Name); deleteErr != nil {
+				log.Printf("clean up saved password for connection %s: %v", req.Name, deleteErr)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *server) exec(w http.ResponseWriter, r *http.Request) {
@@ -664,11 +696,16 @@ func (s *server) disconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setProfileError(req.Name, nil)
+	if removed && s.secrets != nil {
+		if err := s.secrets.Delete(req.Name); err != nil {
+			log.Printf("delete saved password for connection %s: %v", req.Name, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func shouldPersistProfile(req control.ConnectRequest) bool {
-	return !req.NoSave && req.Password == "" && req.Passphrase == ""
+	return !req.NoSave && ((req.Password == "" && req.Passphrase == "") || req.SavePassword)
 }
 
 func (s *server) restoreProfiles() {
@@ -678,7 +715,29 @@ func (s *server) restoreProfiles() {
 		return
 	}
 	for _, profile := range profiles {
-		if err := s.manager.Restore(profile.ConnectRequest()); err != nil {
+		req := profile.ConnectRequest()
+		if profile.PasswordSaved {
+			if s.secrets == nil {
+				err := errors.New(
+					"saved password unavailable (OS keyring not available in this session); reconnect with --save-password",
+				)
+				s.setProfileError(profile.Name, err)
+				log.Printf("restore connection %s: %v", profile.Name, err)
+				continue
+			}
+			secret, err := s.secrets.Get(profile.KeyringAccount())
+			if err != nil {
+				err = fmt.Errorf(
+					"saved password unavailable: %w (stored on a different user or machine); reconnect with --save-password",
+					err,
+				)
+				s.setProfileError(profile.Name, err)
+				log.Printf("restore connection %s: %v", profile.Name, err)
+				continue
+			}
+			req.Password = secret
+		}
+		if err := s.manager.Restore(req); err != nil {
 			s.setProfileError(profile.Name, err)
 			log.Printf("restore connection %s: %v", profile.Name, err)
 		}

@@ -5,15 +5,16 @@ import "time"
 const APIVersion = 1
 
 type ConnectRequest struct {
-	Name       string `json:"name"`
-	Target     string `json:"target"`
-	User       string `json:"user,omitempty"`
-	Identity   string `json:"identity,omitempty"`
-	Passphrase string `json:"passphrase,omitempty"`
-	Password   string `json:"password,omitempty"`
-	KnownHosts string `json:"known_hosts,omitempty"`
-	Insecure   bool   `json:"insecure,omitempty"`
-	NoSave     bool   `json:"no_save,omitempty"`
+	Name         string `json:"name"`
+	Target       string `json:"target"`
+	User         string `json:"user,omitempty"`
+	Identity     string `json:"identity,omitempty"`
+	Passphrase   string `json:"passphrase,omitempty"`
+	Password     string `json:"password,omitempty"`
+	KnownHosts   string `json:"known_hosts,omitempty"`
+	Insecure     bool   `json:"insecure,omitempty"`
+	NoSave       bool   `json:"no_save,omitempty"`
+	SavePassword bool   `json:"save_password,omitempty"`
 }
 
 type ConnectResponse struct {

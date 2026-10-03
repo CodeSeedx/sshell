@@ -89,7 +89,8 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 	flags.StringVar(&req.KnownHosts, "known-hosts", "", "known_hosts path")
 	flags.BoolVar(&req.Insecure, "insecure", false, "skip host key verification")
 	flags.BoolVar(&req.NoSave, "no-save", false, "do not save connection profile")
-	flags.BoolVar(&askPassword, "password", false, "prompt for SSH password")
+	flags.BoolVar(&req.SavePassword, "save-password", false, "store password in the OS keyring for auto-reconnect")
+	flags.Var(&passwordFlag{target: &req.Password, interactive: &askPassword}, "password", "SSH password, or empty to prompt securely")
 	flags.BoolVar(&askPassphrase, "ask-passphrase", false, "prompt for key passphrase")
 	if err := flags.Parse(args); err != nil {
 		return 2, err
@@ -99,6 +100,17 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 	}
 	req.Name = flags.Arg(0)
 	req.Target = flags.Arg(1)
+	if req.SavePassword {
+		switch {
+		case req.NoSave:
+			return 2, errors.New("--save-password and --no-save cannot be combined")
+		case req.Identity != "":
+			return 2, errors.New("--save-password cannot be combined with --identity")
+		}
+		if req.Password == "" && !askPassword {
+			askPassword = true
+		}
+	}
 
 	var err error
 	req.Identity, err = normalizeClientPath(req.Identity)
@@ -131,11 +143,31 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 		return 1, err
 	}
 	if response.Persisted {
-		fmt.Printf("connected %s -> %s (saved)\n", req.Name, req.Target)
+		suffix := "saved"
+		if req.SavePassword {
+			suffix = "saved password"
+		}
+		fmt.Printf("connected %s -> %s (%s)\n", req.Name, req.Target, suffix)
 	} else {
 		fmt.Printf("connected %s -> %s (not saved)\n", req.Name, req.Target)
 	}
 	return 0, nil
+}
+
+// passwordFlag accepts an optional value: "sshell connect --password" prompts
+// interactively (legacy behavior), while "--password=secret" uses the value as
+// the SSH password without prompting. The interactive flag is set to true only
+// when the option appears without a value.
+type passwordFlag struct {
+	target      *string
+	interactive *bool
+}
+
+func (f *passwordFlag) String() string { return *f.target }
+func (f *passwordFlag) Set(value string) error {
+	*f.interactive = value == ""
+	*f.target = value
+	return nil
 }
 
 func execCommand(ctx context.Context, statePath string, args []string) (int, error) {
@@ -924,11 +956,16 @@ Usage:
 
 Connect options:
   -i, --identity PATH     private key (default: ~/.ssh/id_ed25519, id_ecdsa, or id_rsa)
-      --password          securely prompt for a password
+      --password          SSH password; pass a value (--password=secret) to use
+                           it directly, or omit it to prompt securely
       --ask-passphrase    securely prompt for a private-key passphrase
 	  --known-hosts PATH  known_hosts file (default: ~/.ssh/known_hosts)
 	  --insecure          skip host-key verification (unsafe)
 	  --no-save           keep this connection only until the daemon stops
+	  --save-password     store the password in the OS keyring for auto-reconnect,
+	                      instead of prompting again on daemon restart (implies
+	                      saving the profile; on headless Linux this needs
+	                      SSHELL_FILE_KEYRING=1 for a weaker encrypted-file keyring)
 
 Exec options:
       --timeout DURATION  stop after remote runtime (max 24h; timeout exit code 124)

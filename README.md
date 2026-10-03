@@ -133,9 +133,10 @@ sshell connect [options] NAME [USER@]HOST[:PORT]
 | `--user USER` | 指定 SSH 用户（优先于 `USER@HOST` 里的用户名） |
 | `--known-hosts PATH` | 指定 known_hosts 文件，默认 `~/.ssh/known_hosts` |
 | `--insecure` | 跳过主机密钥校验，**仅用于可信的临时测试环境** |
-| `--password` | 从终端安全读取密码，不出现在进程参数里 |
+| `--password` | SSH 密码：可省略值直接交互读取（`--password`，不出现在进程参数里），或用 `--password=secret` 显式指定（注意：显式指定的密码会出现在进程参数/进程列表中） |
 | `--ask-passphrase` | 从终端安全读取私钥口令 |
 | `--no-save` | 本次连接不写入配置文件，daemon 停止后失效 |
+| `--save-password` | 把密码保存到系统密钥环（见[安全说明](#安全说明)），daemon 重启后自动恢复连接时无需再输密码；隐含保存连接配置 |
 
 示例：
 
@@ -146,8 +147,14 @@ sshell connect --identity ~/.ssh/prod_ed25519 prod deploy@example.com:2222
 # 加密私钥
 sshell connect --identity ~/.ssh/prod_ed25519 --ask-passphrase prod deploy@example.com
 
-# 密码认证
+# 密码认证（交互输入，安全）
 sshell connect --password prod deploy@example.com
+
+# 密码认证（显式指定，适合脚本；注意密码会出现在进程参数里）
+sshell connect --password='s3cret' prod deploy@example.com
+
+# 在完全可信的机器上，把密码保存到系统密钥环，daemon 重启后免密重连
+sshell connect --password='s3cret' --save-password prod deploy@example.com
 
 # 使用 SSH Agent（无需任何凭据参数）
 sshell connect prod deploy@example.com
@@ -156,7 +163,7 @@ sshell connect prod deploy@example.com
 sshell connect --no-save staging deploy@staging.example.com
 ```
 
-**保存规则**：使用密码或私钥口令建立的连接不会保存；`--no-save` 显式禁用保存。用临时方式重连一个已保存的名字**不会**删除原有配置——只有 `disconnect` 才会。
+**保存规则**：使用密码或私钥口令建立的连接不会保存；`--no-save` 显式禁用保存。用临时方式重连一个已保存的名字**不会**删除原有配置——只有 `disconnect` 才会。`--save-password` 是例外：它会持久化这条连接，并把密码存进系统密钥环（Windows Credential Manager / macOS Keychain / Linux Secret Service），重启 daemon 后仍能自动重连。该开关只对密码认证生效，不能与 `--identity` 或 `--no-save` 组合使用。
 
 **认证方式**：私钥、加密私钥、SSH Agent、密码都会尝试。Windows 原生 OpenSSH Agent 会自动通过命名管道 `\\.\pipe\openssh-ssh-agent` 连接（也可用 `SSH_AUTH_SOCK` 覆盖）。
 
@@ -455,7 +462,9 @@ sshell exec prod "cd /srv && ls"  # 正确写法
 
 ### 连接配置持久化
 
-可自动恢复的连接配置保存在 `connections.json`，内容仅包括连接名称、目标、用户、私钥路径、known_hosts 路径和主机密钥校验选项。密码、私钥口令以及解析后的私钥**不会**写入该文件。
+可自动恢复的连接配置保存在 `connections.json`，内容仅包括连接名称、目标、用户、私钥路径、known_hosts 路径、主机密钥校验选项以及 `password_saved` 布尔标记。密码、私钥口令以及解析后的私钥**不会**写入该文件。
+
+使用 `--save-password` 时，密码保存在系统密钥环（或可选的加密文件后端），`connections.json` 只记录一个布尔标记，从不写明文或密文。daemon 启动时从密钥环取回密码填进连接请求，进程内存中持有直到连接断开或 daemon 停止。
 
 daemon 启动时会注册已保存的连接并立即在后台尝试重新建立 transport。如果服务器暂时不可达，配置仍会显示在 `sshell list` 中，后续 `sshell exec` 会再次尝试连接。
 
@@ -534,7 +543,9 @@ daemon 启动失败。查看状态目录下的 `daemon.log`（见[状态文件](
 - 所有 CLI 请求都需携带该令牌，daemon 侧使用恒时比较校验。
 - 默认必须通过 `known_hosts` 验证服务器身份。
 - `--insecure` 会禁用主机密钥验证，只应在可信的临时测试环境使用。
-- 密码和私钥口令不会写入磁盘，使用它们建立的连接也不会自动保存；为了支持运行期间重连，解析后的认证方法会留在守护进程内存中，直到连接断开或守护进程停止。
+- 密码和私钥口令不会写入磁盘；使用密码或口令建立的连接默认不会保存，解析后的认证方法会留在守护进程内存中，直到连接断开或守护进程停止。
+- `--save-password` 只在**完全信任的机器**上使用：密码保存在系统密钥环（Windows Credential Manager / macOS Keychain / Linux Secret Service），`connections.json` 只记布尔标记。`disconnect` 会同时删除密钥环条目和配置。
+- Linux 无桌面（无 Secret Service 服务）时，默认**拒绝保存**而不是降到明文；需要时可用 `SSHELL_FILE_KEYRING=1` 启用加密文件后端（AES-256-GCM，主密钥与密文同放一个 0600 文件，仅防同机其他用户的随手读取，**弱于系统密钥环**，仅适用于 headless Linux 应急）。
 - 后台任务输出保存在权限受限的临时文件中，正常停止时删除。
 - 执行输出采用有界分帧转发，不会随命令总输出量持续占用 daemon 内存。
 - 递归归档的解包会拒绝绝对路径、路径逃逸、重复条目、符号链接下的子条目，以及逃逸传输根目录的符号链接目标。
@@ -556,11 +567,12 @@ daemon 启动失败。查看状态目录下的 `daemon.log`（见[状态文件](
 | 文件 | 用途 |
 | --- | --- |
 | `daemon.json` | CLI 发现 daemon 和认证所需的信息（地址、PID、令牌、启动时间） |
-| `connections.json` | 无敏感字段的连接配置 |
+| `connections.json` | 无敏感字段的连接配置（最多含 `password_saved` 布尔标记） |
 | `daemon.log` | 后台进程日志 |
 | `.lock` | 跨进程单实例锁 |
 | `.startup.lock` | 启动协调锁 |
 | `.jobs-*` | 运行期间的临时后台任务输出目录，正常停止时删除 |
+| `secrets/secretring.json` | 仅当启用 `SSHELL_FILE_KEYRING=1`：加密文件密钥环（AES-256-GCM，0600 权限） |
 
 `.lock` 和 `.startup.lock` 在 daemon 停止后仍会保留，但其中不保存凭据。
 
@@ -575,4 +587,5 @@ SSHELL_STATE=/path/to/daemon.json sshell list
 | 变量 | 用途 |
 | --- | --- |
 | `SSHELL_STATE` | 覆盖 daemon 状态文件路径 |
+| `SSHELL_FILE_KEYRING` | 设为 `1` 启用加密文件密钥环后端（仅无系统密钥环时生效，弱于密钥环） |
 | `SSH_AUTH_SOCK` | 覆盖 SSH Agent 地址（Windows 上默认使用命名管道） |

@@ -22,6 +22,8 @@ import (
 	"sshell/internal/filelock"
 )
 
+func TestNavigateNowhere(t *testing.T) {}
+
 func TestExecCommandReturnsPartialOutputAndTimeoutExitCode(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
@@ -823,6 +825,56 @@ func captureStdout(t *testing.T, action func() (int, error)) (string, int, error
 		t.Fatal(readErr)
 	}
 	return string(output), code, actionErr
+}
+
+// TestConnectCommandSavePasswordForwardsAndConflicts exercises the CLI-side
+// wiring of --save-password: the flag reaches the daemon request, the success
+// message reflects it, and the incompatible combinations exit with code 2.
+func TestConnectCommandSavePasswordForwardsAndConflicts(t *testing.T) {
+	requests := make(chan control.ConnectRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case "/v1/connect":
+			var req control.ConnectRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			requests <- req
+			_ = json.NewEncoder(w).Encode(control.ConnectResponse{Persisted: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	statePath := writeTestDaemonState(t, server.URL)
+	output, code, connectErr := captureStdout(t, func() (int, error) {
+		return connectCommand(context.Background(), statePath, []string{
+			"--password=s3cr3t", "--save-password", "prod", "deploy@example.com",
+		})
+	})
+	if connectErr != nil || code != 0 {
+		t.Fatalf("connect = %d, %v", code, connectErr)
+	}
+	if !strings.Contains(output, "(saved password)") {
+		t.Fatalf("stdout = %q, want saved password marker", output)
+	}
+	req := <-requests
+	if !req.SavePassword || req.Password != "s3cr3t" {
+		t.Fatalf("request = %+v, want save_password with password", req)
+	}
+
+	for _, args := range [][]string{
+		{"--save-password", "--no-save", "prod", "deploy@example.com"},
+		{"--save-password", "--identity", "key.pem", "prod", "deploy@example.com"},
+	} {
+		if code, err := connectCommand(context.Background(), statePath, args); code != 2 || err == nil {
+			t.Fatalf("connect %v = %d, %v; want exit 2", args, code, err)
+		}
+	}
 }
 
 func TestNormalizeClientPath(t *testing.T) {
