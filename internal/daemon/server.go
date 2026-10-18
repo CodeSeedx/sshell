@@ -185,6 +185,14 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	if err := s.manager.Connect(ctx, req); err != nil {
+		var hostKeyErr *control.HostKeyIssueError
+		if errors.As(err, &hostKeyErr) {
+			writeJSON(w, http.StatusBadGateway, control.ConnectErrorBody{
+				Error:   err.Error(),
+				HostKey: &hostKeyErr.Issue,
+			})
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}

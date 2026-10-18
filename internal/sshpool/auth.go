@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,25 +136,69 @@ func hostKeyCallback(req control.ConnectRequest) (ssh.HostKeyCallback, error) {
 	if req.Insecure {
 		return ssh.InsecureIgnoreHostKey(), nil
 	}
-	path := req.KnownHosts
-	if path == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("find known_hosts: %w", err)
+	path, err := resolveKnownHostsPath(req)
+	if err != nil {
+		return nil, err
+	}
+	// A fresh machine usually has no known_hosts file yet. knownhosts.New
+	// fails on a missing file, so create an empty one first: an absent
+	// database must mean "host unknown", not "cannot load database", so the
+	// first-trust flow can trigger and the CLI can append to it later.
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("create known_hosts directory: %w", err)
 		}
-		path = filepath.Join(home, ".ssh", "known_hosts")
-	} else {
-		var err error
-		path, err = expandHome(path)
-		if err != nil {
-			return nil, err
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			return nil, fmt.Errorf("create known_hosts %s: %w", path, err)
 		}
+	} else if err != nil {
+		return nil, fmt.Errorf("check known_hosts %s: %w", path, err)
 	}
 	callback, err := knownhosts.New(path)
 	if err != nil {
 		return nil, fmt.Errorf("load known_hosts %s: %w (use --insecure only for trusted test systems)", path, err)
 	}
-	return callback, nil
+	return func(addr string, remote net.Addr, key ssh.PublicKey) error {
+		if err := callback(addr, remote, key); err != nil {
+			var keyErr *knownhosts.KeyError
+			var revokedErr *knownhosts.RevokedError
+			switch {
+			case errors.As(err, &keyErr):
+				status := control.HostKeyUnknown
+				if len(keyErr.Want) > 0 {
+					status = control.HostKeyMismatch
+				}
+				return &control.HostKeyIssueError{Issue: hostKeyIssue(status, addr, key, path)}
+			case errors.As(err, &revokedErr):
+				return &control.HostKeyIssueError{Issue: hostKeyIssue(control.HostKeyRevoked, addr, key, path)}
+			}
+			return err
+		}
+		return nil
+	}, nil
+}
+
+func resolveKnownHostsPath(req control.ConnectRequest) (string, error) {
+	path := req.KnownHosts
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("find known_hosts: %w", err)
+		}
+		return filepath.Join(home, ".ssh", "known_hosts"), nil
+	}
+	return expandHome(path)
+}
+
+func hostKeyIssue(status control.HostKeyStatus, addr string, key ssh.PublicKey, path string) control.HostKeyIssue {
+	return control.HostKeyIssue{
+		Status:      status,
+		Host:        addr,
+		KeyType:     key.Type(),
+		Fingerprint: ssh.FingerprintSHA256(key),
+		Key:         key.Marshal(),
+		KnownHosts:  path,
+	}
 }
 
 func expandHome(path string) (string, error) {

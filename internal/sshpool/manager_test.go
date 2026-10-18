@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -311,5 +312,93 @@ func serveTestSession(channel ssh.Channel, requests <-chan *ssh.Request, sftpRoo
 			Status uint32
 		}{Status: status}))
 		return
+	}
+}
+
+// TestManagerConnectReportsHostKeyIssueAndRecoversAfterAppend drives the full
+// first-trust flow against a real in-process SSH server: with an empty
+// known_hosts the dial fails with the structured unknown-host error, and after
+// the CLI-side append of the presented key the same Connect succeeds with
+// strict verification still in place.
+func TestManagerConnectReportsHostKeyIssueAndRecoversAfterAppend(t *testing.T) {
+	address, stop := startTestSSHServer(t)
+	defer stop()
+
+	manager := NewManager()
+	defer manager.Close()
+
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	req := control.ConnectRequest{
+		Name: "trust", Target: "tester@" + address, Password: "unused", KnownHosts: knownHostsPath,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := manager.Connect(ctx, req)
+	var hostKeyErr *control.HostKeyIssueError
+	if !errors.As(err, &hostKeyErr) {
+		t.Fatalf("Connect = %v, want *HostKeyIssueError", err)
+	}
+	if hostKeyErr.Issue.Status != control.HostKeyUnknown {
+		t.Fatalf("status = %q, want unknown", hostKeyErr.Issue.Status)
+	}
+	if hostKeyErr.Issue.Host != address {
+		t.Fatalf("host = %q, want %q", hostKeyErr.Issue.Host, address)
+	}
+	if len(hostKeyErr.Issue.Key) == 0 || hostKeyErr.Issue.Fingerprint == "" {
+		t.Fatalf("issue carries no key material: %+v", hostKeyErr.Issue)
+	}
+
+	// Simulate the CLI accept-new step: write the presented key, then retry.
+	if err := control.AppendKnownHost(knownHostsPath, hostKeyErr.Issue.Host, hostKeyErr.Issue.Key); err != nil {
+		t.Fatalf("AppendKnownHost: %v", err)
+	}
+	if err := manager.Connect(ctx, req); err != nil {
+		t.Fatalf("Connect after append = %v, want success", err)
+	}
+	info := manager.List()[0]
+	if !info.Connected {
+		t.Fatalf("connection not established: %+v", info)
+	}
+}
+
+// TestManagerConnectRefusesMismatchedHostKey proves that a key change is never
+// auto-accepted: when known_hosts holds a different key for the same host, the
+// connect must fail with the mismatch status.
+func TestManagerConnectRefusesMismatchedHostKey(t *testing.T) {
+	address, stop := startTestSSHServer(t)
+	defer stop()
+
+	manager := NewManager()
+	defer manager.Close()
+
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+
+	// Record a DIFFERENT key for the same host, as if a previous connect had
+	// pinned an older key: the server's key now no longer matches.
+	_, otherPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSigner, err := ssh.NewSignerFromKey(otherPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := control.AppendKnownHost(knownHostsPath, address, otherSigner.PublicKey().Marshal()); err != nil {
+		t.Fatal(err)
+	}
+
+	req := control.ConnectRequest{
+		Name: "rigid", Target: "tester@" + address, Password: "unused", KnownHosts: knownHostsPath,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = manager.Connect(ctx, req)
+	var hostKeyErr *control.HostKeyIssueError
+	if !errors.As(err, &hostKeyErr) {
+		t.Fatalf("Connect = %v, want *HostKeyIssueError", err)
+	}
+	if hostKeyErr.Issue.Status != control.HostKeyMismatch {
+		t.Fatalf("status = %q, want mismatch", hostKeyErr.Issue.Status)
 	}
 }

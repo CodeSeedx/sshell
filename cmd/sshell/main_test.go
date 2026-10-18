@@ -4,11 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +20,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"sshell/internal/control"
 	"sshell/internal/filelock"
@@ -891,5 +897,170 @@ func TestNormalizeClientPath(t *testing.T) {
 	got, err := normalizeClientPath(filepath.Join("keys", "prod"))
 	if err != nil || got != want {
 		t.Fatalf("normalize relative path = %q, %v; want %q", got, err, want)
+	}
+}
+
+// fakeHostKeyDaemon returns an httptest server whose /v1/connect fails the
+// first N times with a structured host-key error body, then succeeds. The
+// presented key blob is recorded via the daemon's issue so the CLI appends it.
+func fakeHostKeyDaemon(
+	t *testing.T,
+	status control.HostKeyStatus,
+	keyBlob []byte,
+	failures int,
+) (*httptest.Server, *string) {
+	t.Helper()
+	var host string
+	var connectCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case "/v1/connect":
+			connectCount++
+			if connectCount <= failures {
+				var request control.ConnectRequest
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(control.ConnectErrorBody{
+					Error: "host key verification failed",
+					HostKey: &control.HostKeyIssue{
+						Status:      status,
+						Host:        host,
+						KeyType:     "ssh-ed25519",
+						Fingerprint: "SHA256:testfingerprint",
+						Key:         keyBlob,
+						KnownHosts:  request.KnownHosts,
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(control.ConnectResponse{Persisted: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	host = strings.TrimPrefix(server.URL, "http://")
+	return server, &host
+}
+
+func TestConnectCommandAcceptNewWritesKnownHostAndRetries(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := signer.PublicKey().Marshal()
+
+	server, host := fakeHostKeyDaemon(t, control.HostKeyUnknown, blob, 1)
+	defer server.Close()
+
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	statePath := writeTestDaemonState(t, server.URL)
+	output, code, connectErr := captureStdout(t, func() (int, error) {
+		return connectCommand(context.Background(), statePath, []string{
+			"--accept-new", "--known-hosts", knownHostsPath, "prod", "user@" + *host,
+		})
+	})
+	if connectErr != nil || code != 0 {
+		t.Fatalf("connect = %d, %v", code, connectErr)
+	}
+	if !strings.Contains(output, "connected prod") {
+		t.Fatalf("stdout = %q", output)
+	}
+
+	// The key must be recorded in the file the daemon reported, in a form the
+	// knownhosts library accepts for the same host.
+	callback, err := knownhosts.New(knownHostsPath)
+	if err != nil {
+		t.Fatalf("knownhosts.New: %v", err)
+	}
+	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2222}
+	if err := callback(*host, remote, signer.PublicKey()); err != nil {
+		t.Fatalf("recorded key does not verify for host %q: %v", *host, err)
+	}
+}
+
+func TestConnectCommandNonTTYRefusesUnknownHost(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, host := fakeHostKeyDaemon(t, control.HostKeyUnknown, key, 10)
+	defer server.Close()
+
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	statePath := writeTestDaemonState(t, server.URL)
+	_, code, connectErr := captureStdout(t, func() (int, error) {
+		return connectCommand(context.Background(), statePath, []string{
+			"--known-hosts", knownHostsPath, "prod", "user@" + *host,
+		})
+	})
+	if code != 1 || connectErr == nil {
+		t.Fatalf("connect = %d, %v; want exit 1", code, connectErr)
+	}
+	if !strings.Contains(connectErr.Error(), "ssh-keyscan") {
+		t.Fatalf("error lacks ssh-keyscan hint: %v", connectErr)
+	}
+	if _, err := os.Stat(knownHostsPath); !os.IsNotExist(err) {
+		t.Fatalf("known_hosts written on refused connect (err = %v)", err)
+	}
+}
+
+func TestConnectCommandRefusesMismatchWithKeygenHint(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, host := fakeHostKeyDaemon(t, control.HostKeyMismatch, key, 10)
+	defer server.Close()
+
+	statePath := writeTestDaemonState(t, server.URL)
+	_, code, connectErr := captureStdout(t, func() (int, error) {
+		return connectCommand(context.Background(), statePath, []string{"prod", "user@" + *host})
+	})
+	if code != 1 || connectErr == nil {
+		t.Fatalf("connect = %d, %v; want exit 1", code, connectErr)
+	}
+	if !strings.Contains(connectErr.Error(), "ssh-keygen -R") {
+		t.Fatalf("error lacks ssh-keygen hint: %v", connectErr)
+	}
+}
+
+func TestConnectCommandAcceptNewWithInsecureExits2(t *testing.T) {
+	statePath := writeTestDaemonState(t, "http://127.0.0.1:1")
+	if code, err := connectCommand(context.Background(), statePath, []string{
+		"--accept-new", "--insecure", "prod", "user@example.com",
+	}); code != 2 || err == nil {
+		t.Fatalf("connect = %d, %v; want exit 2", code, err)
+	}
+}
+
+func TestConfirmHostKey(t *testing.T) {
+	issue := control.HostKeyIssue{Fingerprint: "SHA256:abc123"}
+
+	accepted, err := confirmHostKey(issue, func() (string, error) { return "yes\n", nil })
+	if err != nil || !accepted {
+		t.Fatalf("yes => accepted %v, err %v", accepted, err)
+	}
+	accepted, err = confirmHostKey(issue, func() (string, error) { return "SHA256:abc123\n", nil })
+	if err != nil || !accepted {
+		t.Fatalf("fingerprint => accepted %v, err %v", accepted, err)
+	}
+	accepted, err = confirmHostKey(issue, func() (string, error) { return "abc123\n", nil })
+	if err != nil || !accepted {
+		t.Fatalf("bare fingerprint => accepted %v, err %v", accepted, err)
+	}
+	accepted, err = confirmHostKey(issue, func() (string, error) { return "no\n", nil })
+	if err != nil || accepted {
+		t.Fatalf("no => accepted %v, err %v", accepted, err)
+	}
+	accepted, err = confirmHostKey(issue, func() (string, error) { return "maybe\n", nil })
+	if err != nil || accepted {
+		t.Fatalf("other => accepted %v, err %v", accepted, err)
 	}
 }

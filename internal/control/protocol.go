@@ -143,3 +143,35 @@ type ListResponse struct {
 type ErrorResponse struct {
 	Error string `json:"error"`
 }
+
+// HostKeyStatus describes why host-key verification failed during a connect.
+type HostKeyStatus string
+
+const (
+	// HostKeyUnknown means the host is not in known_hosts at all (first connect).
+	HostKeyUnknown HostKeyStatus = "unknown"
+	// HostKeyMismatch means the presented key differs from the stored one.
+	HostKeyMismatch HostKeyStatus = "mismatch"
+	// HostKeyRevoked means the key is marked revoked in known_hosts.
+	HostKeyRevoked HostKeyStatus = "revoked"
+)
+
+// HostKeyIssue carries the details the CLI needs to offer first-trust: the
+// host, the presented key and fingerprint, and the known_hosts file the daemon
+// verified against. The daemon cannot prompt (it has no terminal), so policy —
+// accept-new, interactive confirmation, writing the key — lives in the CLI.
+type HostKeyIssue struct {
+	Status      HostKeyStatus `json:"status"`
+	Host        string        `json:"host"`
+	KeyType     string        `json:"key_type"`
+	Fingerprint string        `json:"fingerprint"`
+	Key         []byte        `json:"key"`
+	KnownHosts  string        `json:"known_hosts"`
+}
+
+// ConnectErrorBody is the connect error payload when a host-key problem is the
+// cause. HostKey is nil for all other errors, which use ErrorResponse instead.
+type ConnectErrorBody struct {
+	Error   string        `json:"error"`
+	HostKey *HostKeyIssue `json:"host_key,omitempty"`
+}

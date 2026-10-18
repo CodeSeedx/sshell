@@ -66,9 +66,42 @@ func (c *Client) Health(ctx context.Context) error {
 }
 
 func (c *Client) Connect(ctx context.Context, req ConnectRequest) (ConnectResponse, error) {
+	data, err := json.Marshal(req)
+	if err != nil {
+		return ConnectResponse{}, fmt.Errorf("encode request: %w", err)
+	}
+	r, err := c.request(ctx, http.MethodPost, "/v1/connect", bytes.NewReader(data))
+	if err != nil {
+		return ConnectResponse{}, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(r)
+	if err != nil {
+		return ConnectResponse{}, fmt.Errorf("contact daemon: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Host-key failures carry a structured body so the CLI can offer
+		// first-trust handling; decode it before falling back to the generic
+		// daemon error message. The same JSON covers the plain ErrorResponse
+		// shape, so a single decode serves both cases.
+		var body ConnectErrorBody
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err == nil {
+			if body.HostKey != nil {
+				return ConnectResponse{}, &HostKeyIssueError{Issue: *body.HostKey}
+			}
+			if body.Error != "" {
+				return ConnectResponse{}, fmt.Errorf("daemon error (%d): %s", resp.StatusCode, body.Error)
+			}
+		}
+		return ConnectResponse{}, daemonResponseError(resp)
+	}
 	var response ConnectResponse
-	err := c.call(ctx, http.MethodPost, "/v1/connect", req, &response)
-	return response, err
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&response); err != nil {
+		return ConnectResponse{}, fmt.Errorf("decode daemon response: %w", err)
+	}
+	return response, nil
 }
 
 func (c *Client) ExecStream(

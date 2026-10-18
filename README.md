@@ -16,6 +16,7 @@
 - [快速开始](#快速开始)
 - [命令参考](#命令参考)
   - [connect](#connect--建立连接)
+    - [首次连接的主机信任](#首次连接的主机信任)
   - [exec](#exec--执行命令)
   - [jobs / attach / cancel](#jobs--attach--cancel--后台任务)
   - [cp](#cp--传输文件)
@@ -132,6 +133,7 @@ sshell connect [options] NAME [USER@]HOST[:PORT]
 | `-i`, `--identity PATH` | 指定私钥。省略时按 `id_ed25519` → `id_ecdsa` → `id_rsa` 依次尝试 |
 | `--user USER` | 指定 SSH 用户（优先于 `USER@HOST` 里的用户名） |
 | `--known-hosts PATH` | 指定 known_hosts 文件，默认 `~/.ssh/known_hosts` |
+| `--accept-new` | 首次连接时自动记录未知主机密钥，之后严格校验（见[首次连接的主机信任](#首次连接的主机信任)） |
 | `--insecure` | 跳过主机密钥校验，**仅用于可信的临时测试环境** |
 | `--password` | SSH 密码：可省略值直接交互读取（`--password`，不出现在进程参数里），或用 `--password=secret` 显式指定（注意：显式指定的密码会出现在进程参数/进程列表中） |
 | `--ask-passphrase` | 从终端安全读取私钥口令 |
@@ -166,6 +168,28 @@ sshell connect --no-save staging deploy@staging.example.com
 **保存规则**：使用密码或私钥口令建立的连接不会保存；`--no-save` 显式禁用保存。用临时方式重连一个已保存的名字**不会**删除原有配置——只有 `disconnect` 才会。`--save-password` 是例外：它会持久化这条连接，并把密码存进系统密钥环（Windows Credential Manager / macOS Keychain / Linux Secret Service），重启 daemon 后仍能自动重连。该开关只对密码认证生效，不能与 `--identity` 或 `--no-save` 组合使用。
 
 **认证方式**：私钥、加密私钥、SSH Agent、密码都会尝试。Windows 原生 OpenSSH Agent 会自动通过命名管道 `\\.\pipe\openssh-ssh-agent` 连接（也可用 `SSH_AUTH_SOCK` 覆盖）。
+
+### 首次连接的主机信任
+
+连接一台不在 `known_hosts` 里的主机时，`sshell` 会像 OpenSSH 一样先停下来确认，而不是直接报错。守护进程没有终端，因此提示发生在命令行进程里：打印主机名与 `SHA256:` 指纹后，询问 `Are you sure you want to continue connecting (yes/no/[fingerprint])?`。回答 `yes`（或直接输入打印出来的指纹）会把该主机密钥**追加**到 known_hosts（0600/保留原权限，原子写入）并自动重连；回答其它内容则拒绝连接。
+
+```text
+The authenticity of host '103.71.69.253:52586' can't be established.
+ED25519 key fingerprint is SHA256:9r7e7ODLvUbQ2... (host key)
+Are you sure you want to continue connecting (yes/no/[fingerprint])? yes
+connected prod -> 103.71.69.253:52586 (saved)
+```
+
+脚本或 CI 场景没有终端：`sshell` 直接失败并给出出路——用 `ssh-keyscan` 预置密钥，或用 `--accept-new` 在首次连接时自动记录：
+
+```shell
+# 非交互地预置主机密钥
+ssh-keyscan -p 52586 103.71.69.253 >> ~/.ssh/known_hosts
+# 或首次连接自动接受（仅首次，之后严格校验）
+sshell connect --accept-new prod 103.71.69.253:52586
+```
+
+`--accept-new` 等价于 ssh/git 的 `StrictHostKeyChecking=accept-new`：只在密钥**未知**时记录一次，之后每次连接都严格校验，不会掩盖密钥变更。如果主机密钥**变了**（已知的主机换了一把密钥，可能是 MITM），`sshell` 一律拒绝并提示用 `ssh-keygen -R '<host>'` 清除旧条目后重试，绝不自动接受。`--accept-new` 不能与 `--insecure` 组合（`--insecure` 跳过所有校验，见[安全说明](#安全说明)）。
 
 ### `exec` — 执行命令
 
@@ -511,7 +535,7 @@ daemon 启动失败。查看状态目录下的 `daemon.log`（见[状态文件](
 私钥有口令，需要加 `--ask-passphrase`。
 
 **`load known_hosts ...` / 主机密钥校验失败**
-服务器不在 `known_hosts` 中或指纹变了。先确认这是预期的服务器；确属临时测试环境时可用 `--insecure`（**不要**在生产使用）。
+服务器不在 `known_hosts` 中，或指纹变了。首次连接的主机应走[首次连接的主机信任](#首次连接的主机信任)（交互确认或 `--accept-new`）；指纹变了说明主机密钥已更换——先确认这是预期的服务器，再用 `ssh-keygen -R '<host>'` 清除旧条目后重连。确属临时测试环境时才用 `--insecure`（**不要**在生产使用）。
 
 **命令超时退出码 124，但远端进程还在跑**
 用 `nohup`、双重 fork、systemd 等方式脱离 SSH session 的进程不会随 channel 关闭而终止。这类任务应由远程进程管理器负责。普通前台命令会被 `SIGKILL` 终止。
@@ -541,7 +565,7 @@ daemon 启动失败。查看状态目录下的 `daemon.log`（见[状态文件](
 - 守护进程只监听 `127.0.0.1` 的随机端口。
 - 每次启动生成 256 位随机令牌；端口、PID 和令牌保存在用户配置目录，文件权限受限。
 - 所有 CLI 请求都需携带该令牌，daemon 侧使用恒时比较校验。
-- 默认必须通过 `known_hosts` 验证服务器身份。
+- 默认必须通过 `known_hosts` 验证服务器身份；首次连接的主机经用户确认（或 `--accept-new`）写入后，**后续每次连接仍严格校验**，密钥变更会作为可能的 MITM 被拒绝。
 - `--insecure` 会禁用主机密钥验证，只应在可信的临时测试环境使用。
 - 密码和私钥口令不会写入磁盘；使用密码或口令建立的连接默认不会保存，解析后的认证方法会留在守护进程内存中，直到连接断开或守护进程停止。
 - `--save-password` 只在**完全信任的机器**上使用：密码保存在系统密钥环（Windows Credential Manager / macOS Keychain / Linux Secret Service），`connections.json` 只记布尔标记。`disconnect` 会同时删除密钥环条目和配置。

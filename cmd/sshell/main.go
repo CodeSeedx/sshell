@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path"
@@ -16,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 
 	"sshell/internal/control"
@@ -82,12 +84,13 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 	flags := flag.NewFlagSet("connect", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var req control.ConnectRequest
-	var askPassword, askPassphrase bool
+	var askPassword, askPassphrase, acceptNew bool
 	flags.StringVar(&req.User, "user", "", "SSH user")
 	flags.StringVar(&req.Identity, "identity", "", "private key path")
 	flags.StringVar(&req.Identity, "i", "", "private key path")
 	flags.StringVar(&req.KnownHosts, "known-hosts", "", "known_hosts path")
 	flags.BoolVar(&req.Insecure, "insecure", false, "skip host key verification")
+	flags.BoolVar(&acceptNew, "accept-new", false, "auto-accept an unknown host key on first connect")
 	flags.BoolVar(&req.NoSave, "no-save", false, "do not save connection profile")
 	flags.BoolVar(&req.SavePassword, "save-password", false, "store password in the OS keyring for auto-reconnect")
 	flags.Var(&passwordFlag{target: &req.Password, interactive: &askPassword}, "password", "SSH password, or empty to prompt securely")
@@ -110,6 +113,9 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 		if req.Password == "" && !askPassword {
 			askPassword = true
 		}
+	}
+	if acceptNew && req.Insecure {
+		return 2, errors.New("--accept-new cannot be combined with --insecure")
 	}
 
 	var err error
@@ -140,6 +146,10 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 	}
 	response, err := client.Connect(ctx, req)
 	if err != nil {
+		var hostKeyErr *control.HostKeyIssueError
+		if errors.As(err, &hostKeyErr) {
+			return handleHostKeyIssue(ctx, client, req, *hostKeyErr, acceptNew)
+		}
 		return 1, err
 	}
 	if response.Persisted {
@@ -152,6 +162,127 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 		fmt.Printf("connected %s -> %s (not saved)\n", req.Name, req.Target)
 	}
 	return 0, nil
+}
+
+// handleHostKeyIssue implements the CLI side of first-connection host-key
+// trust. The daemon cannot prompt (it has no terminal), so this command
+// process owns all policy: --accept-new auto-accepts an unknown host, an
+// interactive terminal prompts OpenSSH-style, and everything else fails with
+// clear remediation hints. A mismatched or revoked key is always refused.
+func handleHostKeyIssue(
+	ctx context.Context,
+	client *control.Client,
+	req control.ConnectRequest,
+	hostKeyErr control.HostKeyIssueError,
+	acceptNew bool,
+) (int, error) {
+	issue := hostKeyErr.Issue
+	switch issue.Status {
+	case control.HostKeyMismatch:
+		return 1, errors.New(
+			"REMOTE HOST IDENTIFICATION HAS CHANGED for " + issue.Host +
+				"\nThe host key no longer matches the one in " + issue.KnownHosts +
+				".\nPossible man-in-the-middle attack; the connection was refused.\n" +
+				"Remove the stale entry with: ssh-keygen -R '" + issue.Host + "'",
+		)
+	case control.HostKeyRevoked:
+		return 1, errors.New(
+			"host key for " + issue.Host + " is revoked in " + issue.KnownHosts +
+				"; the connection was refused",
+		)
+	}
+
+	fmt.Fprintf(os.Stderr, "The authenticity of host '%s' can't be established.\n", issue.Host)
+	fmt.Fprintf(os.Stderr, "%s key fingerprint is %s.\n", hostKeyLabel(issue.KeyType), issue.Fingerprint)
+
+	if !acceptNew && !term.IsTerminal(int(os.Stdin.Fd())) {
+		return 1, errors.New(
+			"host key verification failed: " + issue.Host + " is not in " + issue.KnownHosts +
+				"\nAdd it non-interactively with:\n    ssh-keyscan -p " + portOf(issue.Host) + " " + hostOf(issue.Host) +
+				" >> " + issue.KnownHosts + "\nor retry with --accept-new to accept this host key once; " +
+				"use --insecure only for trusted test systems",
+		)
+	}
+
+	if !acceptNew {
+		accepted, promptErr := confirmHostKey(issue, readLine)
+		if promptErr != nil {
+			return 1, promptErr
+		}
+		if !accepted {
+			return 1, errors.New("host key verification failed")
+		}
+	}
+
+	if err := control.AppendKnownHost(issue.KnownHosts, issue.Host, issue.Key); err != nil {
+		return 1, fmt.Errorf("record host key: %w", err)
+	}
+
+	// The known_hosts file is re-read on every dial, so the recorded key is
+	// now authoritative: retry the connect once and report its real result.
+	response, err := client.Connect(ctx, req)
+	if err != nil {
+		return 1, err
+	}
+	if response.Persisted {
+		fmt.Printf("connected %s -> %s (saved)\n", req.Name, req.Target)
+	} else {
+		fmt.Printf("connected %s -> %s (not saved)\n", req.Name, req.Target)
+	}
+	return 0, nil
+}
+
+// confirmHostKey prompts for first-trust exactly like OpenSSH: accept "yes"
+// or the printed fingerprint (with or without the SHA256: prefix); anything
+// else refuses. The readLine argument is injectable for tests.
+func confirmHostKey(issue control.HostKeyIssue, readLine func() (string, error)) (bool, error) {
+	fmt.Fprintf(os.Stderr, "Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
+	answer, err := readLine()
+	if err != nil {
+		return false, fmt.Errorf("read confirmation: %w", err)
+	}
+	answer = strings.TrimSpace(answer)
+	if answer == "yes" {
+		return true, nil
+	}
+	if answer == issue.Fingerprint || strings.TrimPrefix(answer, "SHA256:") == strings.TrimPrefix(issue.Fingerprint, "SHA256:") {
+		return true, nil
+	}
+	return false, nil
+}
+
+func readLine() (string, error) {
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	return line, err
+}
+
+func hostKeyLabel(keyType string) string {
+	switch keyType {
+	case ssh.KeyAlgoED25519:
+		return "ED25519"
+	case ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
+		return "ECDSA"
+	case ssh.KeyAlgoRSA:
+		return "RSA"
+	default:
+		return strings.ToUpper(keyType)
+	}
+}
+
+func hostOf(address string) string {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return address
+	}
+	return host
+}
+
+func portOf(address string) string {
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return "22"
+	}
+	return port
 }
 
 // passwordFlag accepts an optional value: "sshell connect --password" prompts
@@ -960,6 +1091,7 @@ Connect options:
                            it directly, or omit it to prompt securely
       --ask-passphrase    securely prompt for a private-key passphrase
 	  --known-hosts PATH  known_hosts file (default: ~/.ssh/known_hosts)
+	  --accept-new        record an unknown host key on first connect, then verify strictly
 	  --insecure          skip host-key verification (unsafe)
 	  --no-save           keep this connection only until the daemon stops
 	  --save-password     store the password in the OS keyring for auto-reconnect,
