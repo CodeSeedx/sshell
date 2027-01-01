@@ -140,25 +140,19 @@ func hostKeyCallback(req control.ConnectRequest) (ssh.HostKeyCallback, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A fresh machine usually has no known_hosts file yet. knownhosts.New
-	// fails on a missing file, so create an empty one first: an absent
-	// database must mean "host unknown", not "cannot load database", so the
-	// first-trust flow can trigger and the CLI can append to it later.
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, fmt.Errorf("create known_hosts directory: %w", err)
-		}
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
-			return nil, fmt.Errorf("create known_hosts %s: %w", path, err)
-		}
-	} else if err != nil {
-		return nil, fmt.Errorf("check known_hosts %s: %w", path, err)
-	}
-	callback, err := knownhosts.New(path)
-	if err != nil {
-		return nil, fmt.Errorf("load known_hosts %s: %w (use --insecure only for trusted test systems)", path, err)
+	// Validate the database up front so a broken known_hosts fails the connect
+	// with a clear error, then re-read it on every handshake. A connection keeps
+	// its ssh.ClientConfig across automatic reconnects, so loading once here
+	// would pin the initial snapshot: key rotations, `ssh-keygen -R`, and
+	// @revoked entries would not apply until a new `sshell connect`.
+	if _, err := loadKnownHosts(path); err != nil {
+		return nil, err
 	}
 	return func(addr string, remote net.Addr, key ssh.PublicKey) error {
+		callback, err := loadKnownHosts(path)
+		if err != nil {
+			return err
+		}
 		if err := callback(addr, remote, key); err != nil {
 			var keyErr *knownhosts.KeyError
 			var revokedErr *knownhosts.RevokedError
@@ -176,6 +170,30 @@ func hostKeyCallback(req control.ConnectRequest) (ssh.HostKeyCallback, error) {
 		}
 		return nil
 	}, nil
+}
+
+// loadKnownHosts ensures the database exists and parses it. A fresh machine
+// usually has no known_hosts file yet; knownhosts.New fails on a missing file,
+// so create an empty one first: an absent database must mean "host unknown",
+// not "cannot load database", so the first-trust flow can trigger and the CLI
+// can append to it later. It is called on every handshake so external edits
+// apply to automatic reconnects too.
+func loadKnownHosts(path string) (ssh.HostKeyCallback, error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("create known_hosts directory: %w", err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			return nil, fmt.Errorf("create known_hosts %s: %w", path, err)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("check known_hosts %s: %w", path, err)
+	}
+	callback, err := knownhosts.New(path)
+	if err != nil {
+		return nil, fmt.Errorf("load known_hosts %s: %w (use --insecure only for trusted test systems)", path, err)
+	}
+	return callback, nil
 }
 
 func resolveKnownHostsPath(req control.ConnectRequest) (string, error) {

@@ -167,3 +167,50 @@ func TestHostKeyCallbackExpandHome(t *testing.T) {
 		t.Fatalf("~/.ssh expansion failed: %v", statErr)
 	}
 }
+
+// TestHostKeyCallbackReloadsKnownHosts proves a callback built once for a
+// connection observes later external edits to known_hosts: rotation, @revoked,
+// and deletion. This is what makes automatic reconnects honor current policy.
+func TestHostKeyCallbackReloadsKnownHosts(t *testing.T) {
+	keyA := testHostKey(t)
+	keyB := testHostKey(t)
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	addr, remote := testRemoteAddr()
+	if err := os.WriteFile(knownHostsPath, []byte(knownhosts.Line([]string{addr}, keyA)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	callback, err := hostKeyCallback(control.ConnectRequest{KnownHosts: knownHostsPath})
+	if err != nil {
+		t.Fatalf("hostKeyCallback: %v", err)
+	}
+	if err := callback(addr, remote, keyA); err != nil {
+		t.Fatalf("callback(keyA) = %v, want nil", err)
+	}
+
+	// Rotate the recorded key; the SAME callback must pick up the new file.
+	if err := os.WriteFile(knownHostsPath, []byte(knownhosts.Line([]string{addr}, keyB)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantHostKeyIssue(t, callback(addr, remote, keyA), control.HostKeyMismatch, knownHostsPath)
+	if err := callback(addr, remote, keyB); err != nil {
+		t.Fatalf("callback(keyB) after rotation = %v, want nil", err)
+	}
+
+	// A revocation written externally must apply to the same callback too.
+	revoked := "@revoked " + knownhosts.Line([]string{addr}, keyB) + "\n"
+	if err := os.WriteFile(knownHostsPath, []byte(revoked), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantHostKeyIssue(t, callback(addr, remote, keyB), control.HostKeyRevoked, knownHostsPath)
+
+	// A deleted known_hosts is recreated as an empty database: unknown host,
+	// not a hard load failure, so first-trust can run again.
+	if err := os.Remove(knownHostsPath); err != nil {
+		t.Fatal(err)
+	}
+	wantHostKeyIssue(t, callback(addr, remote, keyB), control.HostKeyUnknown, knownHostsPath)
+	if _, statErr := os.Stat(knownHostsPath); statErr != nil {
+		t.Fatalf("known_hosts was not recreated: %v", statErr)
+	}
+}

@@ -39,9 +39,26 @@ func Open(stateDir string, allowFileFallback bool) (Ring, error) {
 	return ring, nil
 }
 
-// probeKeyring checks that the OS keyring is usable without storing anything.
+// probeAccount is the temporary keyring account used to check availability.
+const probeAccount = Service + ".probe"
+
+// probeKeyring checks that the OS keyring is usable. The probe writes an empty
+// entry and removes it again so no credential is left behind.
 func probeKeyring() error {
-	return keyring.Set(Service, Service+".probe", "")
+	return probeKeyringWith(keyring.Set, keyring.Delete)
+}
+
+func probeKeyringWith(
+	set func(service, user, password string) error,
+	remove func(service, user string) error,
+) error {
+	if err := set(Service, probeAccount, ""); err != nil {
+		return err
+	}
+	// The probe already succeeded; failing to clean up must not make a usable
+	// keyring look unavailable.
+	_ = remove(Service, probeAccount)
+	return nil
 }
 
 type keyringRing struct{}

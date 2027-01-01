@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -400,5 +401,179 @@ func TestManagerConnectRefusesMismatchedHostKey(t *testing.T) {
 	}
 	if hostKeyErr.Issue.Status != control.HostKeyMismatch {
 		t.Fatalf("status = %q, want mismatch", hostKeyErr.Issue.Status)
+	}
+}
+
+// TestManagerReconnectUsesRefreshedKnownHosts proves an existing connection's
+// automatic reconnect re-reads known_hosts instead of pinning the snapshot
+// taken when the connection was created.
+func TestManagerReconnectUsesRefreshedKnownHosts(t *testing.T) {
+	address, stop := startTestSSHServer(t)
+	defer stop()
+
+	manager := NewManager()
+	defer manager.Close()
+
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	req := control.ConnectRequest{
+		Name: "refresh", Target: "tester@" + address, Password: "unused", KnownHosts: knownHostsPath,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// First trust: record the server's real key, then connect.
+	err := manager.Connect(ctx, req)
+	var hostKeyErr *control.HostKeyIssueError
+	if !errors.As(err, &hostKeyErr) {
+		t.Fatalf("first Connect = %v, want *HostKeyIssueError", err)
+	}
+	if err := control.AppendKnownHost(knownHostsPath, hostKeyErr.Issue.Host, hostKeyErr.Issue.Key); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Connect(ctx, req); err != nil {
+		t.Fatalf("Connect after trust = %v", err)
+	}
+
+	// Replace known_hosts with a different key for the same host, as an
+	// external key rotation or ssh-keygen -R would.
+	if err := os.Remove(knownHostsPath); err != nil {
+		t.Fatal(err)
+	}
+	_, otherPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSigner, err := ssh.NewSignerFromKey(otherPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := control.AppendKnownHost(knownHostsPath, address, otherSigner.PublicKey().Marshal()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Break the live transport so the next command must reconnect through the
+	// connection's existing ssh.ClientConfig.
+	manager.mu.RLock()
+	conn := manager.connections["refresh"]
+	manager.mu.RUnlock()
+	conn.mu.Lock()
+	live := conn.client
+	conn.mu.Unlock()
+	if live == nil {
+		t.Fatal("connection has no live transport")
+	}
+	if err := live.Close(); err != nil {
+		t.Fatalf("close transport: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	_, execErr := manager.ExecStream(ctx, control.ExecRequest{Name: "refresh", Command: "ok"}, &stdout, &stderr)
+	if !errors.As(execErr, &hostKeyErr) {
+		t.Fatalf("ExecStream after known_hosts change = %v, want *HostKeyIssueError", execErr)
+	}
+	if hostKeyErr.Issue.Status != control.HostKeyMismatch {
+		t.Fatalf("status = %q, want mismatch", hostKeyErr.Issue.Status)
+	}
+
+	// Restore the real key; the same connection must recover on reconnect.
+	if err := os.Remove(knownHostsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.AppendKnownHost(knownHostsPath, address, hostKeyErr.Issue.Key); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code, err := manager.ExecStream(ctx, control.ExecRequest{Name: "refresh", Command: "ok"}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("ExecStream after restoring known_hosts: %v", err)
+	}
+	if code != 0 || stdout.String() != "hello\n" {
+		t.Fatalf("ExecStream = code %d stdout %q", code, stdout.String())
+	}
+}
+
+// startBlackholeSSHListener accepts TCP connections and holds them without
+// speaking SSH, so a client dial stalls in the handshake until its deadline.
+func startBlackholeSSHListener(t *testing.T) (string, <-chan net.Conn, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan net.Conn, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- conn:
+			default:
+				_ = conn.Close()
+			}
+		}
+	}()
+	stop := func() {
+		_ = listener.Close()
+		<-done
+		close(accepted)
+		for conn := range accepted {
+			_ = conn.Close()
+		}
+	}
+	return listener.Addr().String(), accepted, stop
+}
+
+// TestCloseAndDisconnectDoNotWaitForInProgressDial guards against close paths
+// blocking on a reconnect handshake that an unresponsive server can stall for
+// up to the dial timeout.
+func TestCloseAndDisconnectDoNotWaitForInProgressDial(t *testing.T) {
+	for _, action := range []string{"close", "disconnect"} {
+		t.Run(action, func(t *testing.T) {
+			address, accepted, stop := startBlackholeSSHListener(t)
+			defer stop()
+
+			manager := NewManager()
+			defer manager.Close()
+			if err := manager.Restore(control.ConnectRequest{
+				Name: "slow", Target: "tester@" + address, Password: "unused", Insecure: true,
+			}); err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+
+			// Wait until the background reconnect reached the TCP accept, i.e.
+			// it is inside the SSH handshake.
+			var held net.Conn
+			select {
+			case held = <-accepted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("reconnect dial never started")
+			}
+			defer held.Close()
+
+			manager.mu.RLock()
+			conn := manager.connections["slow"]
+			manager.mu.RUnlock()
+			if info := conn.info(); info.Connected || info.LastError != "connection attempt in progress" {
+				t.Fatalf("info during dial = %+v, want in-progress error", info)
+			}
+
+			started := time.Now()
+			switch action {
+			case "close":
+				manager.Close()
+			case "disconnect":
+				if err := manager.Disconnect("slow"); err != nil {
+					t.Fatalf("Disconnect: %v", err)
+				}
+			}
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Fatalf("%s took %s while a dial was in progress; it must not wait for the network", action, elapsed)
+			}
+		})
 	}
 }

@@ -48,6 +48,7 @@ type Manager struct {
 
 type connection struct {
 	mu          sync.Mutex
+	dialMu      sync.Mutex
 	name        string
 	target      Target
 	config      *ssh.ClientConfig
@@ -56,6 +57,7 @@ type connection struct {
 	connectedAt time.Time
 	lastUsedAt  time.Time
 	lastError   string
+	dialing     bool
 	stop        chan struct{}
 	closed      bool
 	closeOnce   sync.Once
@@ -337,23 +339,70 @@ func stopSession(
 	}
 }
 
+// ensureClient returns the live SSH transport, dialing one if needed. Dials are
+// serialized by dialMu but never run under mu: closing or disconnecting a
+// connection must not wait for an unresponsive server's handshake (bounded only
+// by the dial timeout) to finish. A dial that completes after close discards
+// its transport instead of installing it.
 func (c *connection) ensureClient(ctx context.Context) (*ssh.Client, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil, errors.New("connection is closed")
 	}
 	if c.client != nil {
-		return c.client, nil
+		client := c.client
+		c.mu.Unlock()
+		return client, nil
 	}
-	client, err := dialSSH(ctx, c.target.Address, c.config)
-	if err != nil {
-		c.lastError = err.Error()
+	c.mu.Unlock()
+
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errors.New("connection is closed")
+	}
+	if c.client != nil {
+		client := c.client
+		c.mu.Unlock()
+		return client, nil
+	}
+	c.dialing = true
+	c.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		c.mu.Lock()
+		c.dialing = false
+		c.mu.Unlock()
 		return nil, fmt.Errorf("reconnect to %s: %w", c.target.Address, err)
+	}
+
+	client, err := dialSSH(ctx, c.target.Address, c.config)
+	c.mu.Lock()
+	c.dialing = false
+	if err != nil {
+		closed := c.closed
+		if !closed {
+			c.lastError = err.Error()
+		}
+		c.mu.Unlock()
+		if closed {
+			return nil, errors.New("connection is closed")
+		}
+		return nil, fmt.Errorf("reconnect to %s: %w", c.target.Address, err)
+	}
+	if c.closed {
+		c.mu.Unlock()
+		_ = client.Close()
+		return nil, errors.New("connection is closed")
 	}
 	c.client = client
 	c.connectedAt = time.Now()
 	c.lastError = ""
+	c.mu.Unlock()
 	return client, nil
 }
 
@@ -433,6 +482,10 @@ func (c *connection) info() control.ConnectionInfo {
 	info.Connected = c.client != nil
 	info.ConnectedAt = c.connectedAt
 	info.LastUsedAt = c.lastUsedAt
+	if c.dialing {
+		info.LastError = "connection attempt in progress"
+		return info
+	}
 	info.LastError = c.lastError
 	return info
 }
@@ -441,15 +494,17 @@ func (c *connection) close() {
 	c.closeOnce.Do(func() {
 		close(c.stop)
 		c.mu.Lock()
-		defer c.mu.Unlock()
 		c.closed = true
-		if c.client != nil {
-			_ = c.client.Close()
-			c.client = nil
+		client := c.client
+		c.client = nil
+		authCloser := c.authCloser
+		c.authCloser = nil
+		c.mu.Unlock()
+		if client != nil {
+			_ = client.Close()
 		}
-		if c.authCloser != nil {
-			_ = c.authCloser.Close()
-			c.authCloser = nil
+		if authCloser != nil {
+			_ = authCloser.Close()
 		}
 	})
 }

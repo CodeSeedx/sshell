@@ -152,16 +152,23 @@ func connectCommand(ctx context.Context, statePath string, args []string) (int, 
 		}
 		return 1, err
 	}
-	if response.Persisted {
-		suffix := "saved"
-		if req.SavePassword {
-			suffix = "saved password"
-		}
-		fmt.Printf("connected %s -> %s (%s)\n", req.Name, req.Target, suffix)
-	} else {
-		fmt.Printf("connected %s -> %s (not saved)\n", req.Name, req.Target)
-	}
+	printConnected(req.Name, req.Target, response.Persisted, req.SavePassword)
 	return 0, nil
+}
+
+// printConnected reports the outcome of a successful connect. Both the direct
+// path and the first-trust retry path use it so --save-password is always
+// reported as "(saved password)".
+func printConnected(name, target string, persisted, savedPassword bool) {
+	if !persisted {
+		fmt.Printf("connected %s -> %s (not saved)\n", name, target)
+		return
+	}
+	suffix := "saved"
+	if savedPassword {
+		suffix = "saved password"
+	}
+	fmt.Printf("connected %s -> %s (%s)\n", name, target, suffix)
 }
 
 // handleHostKeyIssue implements the CLI side of first-connection host-key
@@ -224,11 +231,7 @@ func handleHostKeyIssue(
 	if err != nil {
 		return 1, err
 	}
-	if response.Persisted {
-		fmt.Printf("connected %s -> %s (saved)\n", req.Name, req.Target)
-	} else {
-		fmt.Printf("connected %s -> %s (not saved)\n", req.Name, req.Target)
-	}
+	printConnected(req.Name, req.Target, response.Persisted, req.SavePassword)
 	return 0, nil
 }
 

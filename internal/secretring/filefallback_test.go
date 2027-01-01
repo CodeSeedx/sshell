@@ -2,10 +2,12 @@ package secretring
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -158,5 +160,53 @@ func TestFileRingToleranceForMissingEntries(t *testing.T) {
 	ring := openTestRing(t)
 	if _, err := ring.Get("does-not-exist"); err == nil {
 		t.Fatal("Get for missing account succeeded, want error")
+	}
+}
+
+// TestFileRingConcurrentAccessPreservesAllEntries drives the fileRing the way
+// the daemon does: concurrent HTTP handlers sharing one ring. Run with -race to
+// catch unsynchronized map access; the reopen check catches lost updates.
+func TestFileRingConcurrentAccessPreservesAllEntries(t *testing.T) {
+	directory := t.TempDir()
+	ring, err := openFileRing(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				account := fmt.Sprintf("conn-%d-%d", worker, i)
+				secret := fmt.Sprintf("secret-%d-%d", worker, i)
+				if err := ring.Store(account, secret); err != nil {
+					t.Errorf("Store(%s): %v", account, err)
+					return
+				}
+				if got, err := ring.Get(account); err != nil || got != secret {
+					t.Errorf("Get(%s) = %q, %v; want %q", account, got, err, secret)
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+
+	reopened, err := openFileRing(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for worker := 0; worker < workers; worker++ {
+		for i := 0; i < perWorker; i++ {
+			account := fmt.Sprintf("conn-%d-%d", worker, i)
+			want := fmt.Sprintf("secret-%d-%d", worker, i)
+			got, err := reopened.Get(account)
+			if err != nil || got != want {
+				t.Fatalf("after reopen Get(%s) = %q, %v; want %q", account, got, err, want)
+			}
+		}
 	}
 }

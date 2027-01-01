@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // fileRing stores secrets encrypted with AES-256-GCM under a 0600 file. The
@@ -19,6 +20,7 @@ import (
 // reading the state directory). It is strictly weaker than the OS keyring and
 // is opt-in via SSHELL_FILE_KEYRING=1 for headless Linux.
 type fileRing struct {
+	mu        sync.Mutex
 	directory string
 	path      string
 	masterKey []byte
@@ -103,6 +105,8 @@ func (r *fileRing) ensureKey() error {
 }
 
 func (r *fileRing) Store(account, secret string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := r.ensureKey(); err != nil {
 		return err
 	}
@@ -127,6 +131,8 @@ func (r *fileRing) Store(account, secret string) error {
 }
 
 func (r *fileRing) Get(account string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	encoded, ok := r.entries[account]
 	if !ok {
 		return "", fmt.Errorf("keyring entry for %q not found", account)
@@ -152,6 +158,8 @@ func (r *fileRing) Get(account string) (string, error) {
 }
 
 func (r *fileRing) Delete(account string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if _, ok := r.entries[account]; !ok {
 		return nil
 	}

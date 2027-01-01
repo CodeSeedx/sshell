@@ -985,6 +985,35 @@ func TestConnectCommandAcceptNewWritesKnownHostAndRetries(t *testing.T) {
 	}
 }
 
+func TestConnectCommandAcceptNewRetryReportsSavedPassword(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server, host := fakeHostKeyDaemon(t, control.HostKeyUnknown, signer.PublicKey().Marshal(), 1)
+	defer server.Close()
+
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	statePath := writeTestDaemonState(t, server.URL)
+	output, code, connectErr := captureStdout(t, func() (int, error) {
+		return connectCommand(context.Background(), statePath, []string{
+			"--accept-new", "--password=s3cr3t", "--save-password",
+			"--known-hosts", knownHostsPath, "prod", "user@" + *host,
+		})
+	})
+	if connectErr != nil || code != 0 {
+		t.Fatalf("connect = %d, %v", code, connectErr)
+	}
+	if !strings.Contains(output, "(saved password)") {
+		t.Fatalf("stdout = %q, want saved password marker after first-trust retry", output)
+	}
+}
+
 func TestConnectCommandNonTTYRefusesUnknownHost(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
