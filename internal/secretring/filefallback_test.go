@@ -119,20 +119,18 @@ func TestFileRingRejectsCorruptMasterKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Flip one hex nibble of the master key; the key must no longer validate.
+	// Stay within the hex alphabet so the document still parses.
+	const hexDigits = "0123456789abcdef"
 	corrupt := []byte(document.MasterKey)
 	flipped := false
 	for i, b := range corrupt {
-		switch {
-		case b >= '0' && b < 'f':
-			corrupt[i] = b + 1
-			flipped = true
-		case b == 'f':
-			corrupt[i] = '0'
-			flipped = true
+		index := strings.IndexByte(hexDigits, b)
+		if index < 0 {
+			continue
 		}
-		if flipped {
-			break
-		}
+		corrupt[i] = hexDigits[(index+1)%len(hexDigits)]
+		flipped = true
+		break
 	}
 	if !flipped {
 		t.Fatal("test master key has no nibble to corrupt")

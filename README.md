@@ -65,6 +65,33 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/sshell-windows.exe   ./
 
 支持 Windows、Linux 和 macOS。
 
+### 自动构建与发布
+
+仓库通过 GitHub Actions 自动测试、交叉编译并发布：
+
+- **CI**（`.github/workflows/ci.yml`）：推送到 `main` 或提交 pull request 时，运行 `gofmt` 检查、`go vet`、`go test -race`，并交叉编译全部发布目标。
+- **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签（例如 `v0.1.0`）时，先运行测试，再交叉编译并创建 GitHub Release，上传各平台归档和 `SHA256SUMS`。
+
+发布一个新版本：
+
+```shell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+也可以在 GitHub Actions 页面手动运行 **Release** 工作流，填写已存在的标签。带连字符的标签（如 `v0.2.0-rc.1`）会创建预发布版本。归档命名如下：
+
+| 归档 | 平台 |
+| --- | --- |
+| `sshell-linux-amd64.tar.gz` | Linux x86-64 |
+| `sshell-linux-arm64.tar.gz` | Linux ARM64 |
+| `sshell-darwin-amd64.tar.gz` | macOS Intel |
+| `sshell-darwin-arm64.tar.gz` | macOS Apple Silicon |
+| `sshell-windows-amd64.zip` | Windows x86-64 |
+| `sshell-windows-arm64.zip` | Windows ARM64 |
+
+每个归档包含对应平台的 `sshell`（Windows 为 `sshell.exe`）和 `README.md`。构建时会把标签版本（去掉前缀 `v`）写入 `sshell version`。发布需要工作流具备 `contents: write` 权限，已在工作流中声明。
+
 ---
 
 ## 快速开始
